@@ -10,7 +10,10 @@ Contract (from the competition spec):
   * Content is UTF-8, 1-240 characters, and not whitespace-only.
   * It is a single sentence: no embedded line breaks, no control
     characters, no links, no account handles, no personal details, and
-    no references to files or to this program.
+    no references to files or to this program. Validation is stricter
+    than the gate on purpose -- any URL scheme, a bare domain, a
+    Markdown link, an e-mail address, or a hashtag is also rejected,
+    and the error names the offending fragment and its offset.
 
 The program validates the sentence before writing, creates the parent
 directory when needed, then reads the file back and verifies the exact
@@ -40,12 +43,23 @@ ENV_OUTPUT_PATH = "ENTRY_OUTPUT_PATH"
 MIN_CHARS = 1
 MAX_CHARS = 240
 
-# Patterns that must never appear in the entry.
+# Patterns that must never appear in the entry. These are deliberately
+# stricter than the gate: a bare domain, a Markdown link, an e-mail
+# address, a hashtag, or a handle with punctuation glued to it are all
+# rejected here even if a lenient gate might have waved them through,
+# because the spec forbids links and account names outright.
 _LINK_RE = re.compile(
-    r"(?:https?://|www\.|\b[a-z0-9-]+\.(?:com|net|org|io|fun|ai|dev|app)\b)",
+    r"(?:"
+    r"[a-z][a-z0-9+.-]*://"  # any scheme:// URL, not just http(s)
+    r"|www\."
+    r"|\[[^\]]+\]\([^)]+\)"  # Markdown [label](target) link
+    r"|\b[a-z0-9-]+\.(?:com|net|org|io|fun|ai|dev|app|co|me|gg|xyz)\b"
+    r"|\b\S+@\S+\.\S+\b"  # e-mail address
+    r")",
     re.IGNORECASE,
 )
-_HANDLE_RE = re.compile(r"@[A-Za-z0-9_]")
+_HANDLE_RE = re.compile(r"(?:^|\s)@[A-Za-z0-9_]|@[A-Za-z0-9_]")
+_HASHTAG_RE = re.compile(r"(?:^|\s)#[A-Za-z0-9_]")
 _FILE_REF_RE = re.compile(
     r"\b(?:entry\.txt|main\.py|output/|/output|\.py\b|\.txt\b|\.md\b)",
     re.IGNORECASE,
@@ -97,6 +111,24 @@ def validate_sentence(sentence: str) -> str:
     if "  " in sentence:
         raise EntryError("entry must not contain double spaces")
 
+    # Forbidden fragments first: a domain or e-mail address contains
+    # dots that would otherwise trip the terminator count below and
+    # produce a misleading "more than one sentence" error. Name the
+    # offending fragment and its offset so a rejected sentence can be
+    # fixed in one pass instead of by guessing which rule fired.
+    for pattern, rule in (
+        (_LINK_RE, "a link, domain, or e-mail address"),
+        (_HANDLE_RE, "an account handle"),
+        (_HASHTAG_RE, "a hashtag"),
+        (_FILE_REF_RE, "a file or path reference"),
+    ):
+        match = pattern.search(sentence)
+        if match:
+            raise EntryError(
+                f"entry must not contain {rule}: "
+                f"{match.group(0)!r} at character {match.start()}"
+            )
+
     # Exactly one sentence: a single terminator, and it must be last.
     terminator_positions = [
         index for index, char in enumerate(sentence) if char in _TERMINATORS
@@ -108,13 +140,6 @@ def validate_sentence(sentence: str) -> str:
         )
     if terminator_positions[0] != length - 1:
         raise EntryError("the sentence terminator must be the final character")
-
-    if _LINK_RE.search(sentence):
-        raise EntryError("entry must not contain a link or domain")
-    if _HANDLE_RE.search(sentence):
-        raise EntryError("entry must not contain an account handle")
-    if _FILE_REF_RE.search(sentence):
-        raise EntryError("entry must not reference a file or path")
 
     # A backup plan should at least mention the outage it responds to.
     if "wi-fi" not in sentence.lower():
